@@ -1,0 +1,115 @@
+name: Build patched release
+
+# Checks the upstream repository for a new release, merges the burst FOV
+# patch branch into it, builds plugin.dll and publishes it as a release of
+# this fork. Also rebuilds when the patch branch changes.
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if this release already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: patched-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: z3lx/genshin-unlock
+  PATCH_BRANCH: fix/burst-fov-framing
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out patch branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+
+      - name: Decide whether to build
+        id: plan
+        shell: bash
+        run: |
+          tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          patch=$(git rev-parse HEAD)
+          release="$tag-burstfix"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "patch=$patch" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+          build=true
+          if body=$(gh release view "$release" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null); then
+            if [[ "$body" == *"$patch"* && "${{ inputs.force }}" != "true" ]]; then
+              build=false
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Upstream $tag, patch $patch, build=$build"
+
+      - name: Merge patch into upstream release
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM" "refs/tags/${{ steps.plan.outputs.tag }}"
+          git checkout -B build FETCH_HEAD
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              merge --no-edit "${{ steps.plan.outputs.patch }}"
+
+      - name: Configure
+        if: steps.plan.outputs.build == 'true'
+        shell: pwsh
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build plugin
+        if: steps.plan.outputs.build == 'true'
+        shell: pwsh
+        run: cmake --build build --config Release --target plugin
+
+      - name: Package mod.zip
+        if: steps.plan.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          gh release download "${{ steps.plan.outputs.tag }}" --repo $env:UPSTREAM --pattern mod.zip --dir upstream
+          Expand-Archive upstream/mod.zip -DestinationPath mod
+          $dlls = @(Get-ChildItem mod -Recurse -Filter plugin.dll)
+          if ($dlls.Count -ne 1) { throw "Expected one plugin.dll in upstream mod.zip, found $($dlls.Count)" }
+          Copy-Item build/Release/plugin.dll $dlls[0].FullName -Force
+          Compress-Archive -Path mod/* -DestinationPath mod.zip
+          Copy-Item build/Release/plugin.dll plugin.dll
+
+      - name: Publish release
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          tag="${{ steps.plan.outputs.tag }}"
+          patch="${{ steps.plan.outputs.patch }}"
+          release="${{ steps.plan.outputs.release }}"
+          gh release delete "$release" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+          git push --force origin "build:refs/tags/$release"
+          cat > notes.md <<NOTES
+          Upstream release [$tag](https://github.com/$UPSTREAM/releases/tag/$tag) with the burst FOV fix from \`$PATCH_BRANCH\` merged in.
+
+          \`mod.zip\` is the upstream package with \`plugin.dll\` replaced. To enable the fix, add to \`plugin_config.json\`:
+
+          \`\`\`json
+          "fixBurstFov": true,
+          "burstFovDelayMs": 1600,
+          "burstFovKey": "Q"
+          \`\`\`
+
+          Patch commit: $patch
+          NOTES
+          gh release create "$release" mod.zip plugin.dll \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "$tag + burst FOV fix" --notes-file notes.md
